@@ -30,7 +30,7 @@ enum AppWindowBootstrap {
         DispatchQueue.main.async {
             controllers = controllers.filter { controller in
                 guard let window = controller.window else { return false }
-                if window.isVisible && window.title.hasPrefix("Untitled") {
+                if window.isVisible, SessionState.store(for: window)?.canReuseForOpening == true {
                     window.close()
                     return false
                 }
@@ -243,7 +243,6 @@ enum SessionState {
     static var pendingRestoreURLs: [URL] = []
     static var pendingRestoreDrafts: [URL] = []
     static var pendingRestoreItems: [PendingRestoreItem] = []
-    static var pendingWorkflowyImportURLs: [URL] = []
     static var pendingUntitledCopies: [PendingUntitledCopy] = []
     private static var pendingOpenURLs: [URL] = []
 
@@ -293,33 +292,24 @@ enum SessionState {
             guard let window = ref.window,
                   window.isVisible,
                   let store = ref.store,
-                  store.document?.fileURL == nil,
-                  isEmptyUntitled(store) else { continue }
+                  store.canReuseForOpening else { continue }
             window.close()
         }
     }
 
-    private static func isEmptyUntitled(_ store: OutlineStore) -> Bool {
-        store.root.children.count == 1
-            && store.root.children[0].text.isEmpty
-            && store.root.children[0].note.isEmpty
-            && store.root.children[0].children.isEmpty
-    }
-
     /// Collect file paths from all living OutlineStore instances and save to UserDefaults.
     /// Also saves untitled document content to draft files and preserves window/tab grouping.
-    static func saveOpenDocuments() {
+    @discardableResult
+    static func saveOpenDocuments() -> Bool {
         cleanupWindowStores()
         let fm = FileManager.default
 
         // Ensure drafts directory exists
         try? fm.createDirectory(at: draftsDirectory, withIntermediateDirectories: true)
 
-        // Remove old draft files before saving new ones
+        // Keep the previous recovery set until all replacements are on disk.
+        guard pendingRestoreItems.isEmpty, pendingRestoreDrafts.isEmpty else { return false }
         let oldDraftPaths = UserDefaults.standard.stringArray(forKey: draftsKey) ?? []
-        for path in oldDraftPaths {
-            try? fm.removeItem(atPath: path)
-        }
 
         // Build window groups: [[entry]] where each entry is either a file path or a draft UUID
         var windowGroups: [[[String: String]]] = []
@@ -330,6 +320,19 @@ enum SessionState {
         var flatSavedPaths: [String] = []
         var seenPaths = Set<String>()
 
+        func entry(for store: OutlineStore) throws -> [String: String]? {
+            if let path = store.document?.fileURL?.path {
+                if seenPaths.insert(path).inserted { flatSavedPaths.append(path) }
+                return ["path": path, "isDraft": "false"]
+            }
+            guard !store.isBlank else { return nil }
+            let draftId = UUID().uuidString
+            let url = draftsDirectory.appendingPathComponent("\(draftId).opml")
+            try OPMLService.serialize(root: store.root).write(to: url, options: .atomic)
+            savedDraftPaths.append(url.path)
+            return ["draft": draftId, "isDraft": "true"]
+        }
+
         for window in NSApp.windows {
             let tabWindows = window.tabGroup?.windows ?? [window]
             var group: [[String: String]] = []
@@ -337,29 +340,13 @@ enum SessionState {
             for tabWindow in tabWindows {
                 let id = ObjectIdentifier(tabWindow)
                 guard seenWindows.insert(id).inserted,
-                      tabWindow.isVisible,
                       let store = windowStores[id]?.store else { continue }
 
-                if let url = store.document?.fileURL {
-                    // Saved document
-                    let path = url.path
-                    group.append(["path": path, "isDraft": "false"])
-                    if seenPaths.insert(path).inserted {
-                        flatSavedPaths.append(path)
-                    }
-                } else if store.root.children.count > 1 ||
-                          (store.root.children.count == 1 && !store.root.children[0].text.isEmpty) {
-                    // Untitled document with content -- save as draft
-                    let draftId = UUID().uuidString
-                    let draftURL = draftsDirectory.appendingPathComponent("\(draftId).opml")
-                    let data = OPMLService.serialize(root: store.root)
-                    do {
-                        try data.write(to: draftURL, options: .atomic)
-                        savedDraftPaths.append(draftURL.path)
-                        group.append(["draft": draftId, "isDraft": "true"])
-                    } catch {
-                        // Draft save failed -- skip this entry
-                    }
+                do {
+                    if let item = try entry(for: store) { group.append(item) }
+                } catch {
+                    for path in savedDraftPaths { try? fm.removeItem(atPath: path) }
+                    return false
                 }
             }
 
@@ -387,24 +374,11 @@ enum SessionState {
             }
 
             for store in fallbackStores {
-                if let url = store.document?.fileURL {
-                    let path = url.path
-                    group.append(["path": path, "isDraft": "false"])
-                    if seenPaths.insert(path).inserted {
-                        flatSavedPaths.append(path)
-                    }
-                } else if store.root.children.count > 1 ||
-                            (store.root.children.count == 1 && !store.root.children[0].text.isEmpty) {
-                    let draftId = UUID().uuidString
-                    let draftURL = draftsDirectory.appendingPathComponent("\(draftId).opml")
-                    let data = OPMLService.serialize(root: store.root)
-                    do {
-                        try data.write(to: draftURL, options: .atomic)
-                        savedDraftPaths.append(draftURL.path)
-                        group.append(["draft": draftId, "isDraft": "true"])
-                    } catch {
-                        // Draft save failed -- skip this entry
-                    }
+                do {
+                    if let item = try entry(for: store) { group.append(item) }
+                } catch {
+                    for path in savedDraftPaths { try? fm.removeItem(atPath: path) }
+                    return false
                 }
             }
             if !group.isEmpty {
@@ -423,7 +397,15 @@ enum SessionState {
         } else {
             UserDefaults.standard.removeObject(forKey: windowGroupsKey)
         }
-        UserDefaults.standard.synchronize()
+        guard UserDefaults.standard.synchronize() else { return false }
+        for path in oldDraftPaths {
+            let url = URL(fileURLWithPath: path)
+            guard url.deletingLastPathComponent().standardizedFileURL == draftsDirectory.standardizedFileURL,
+                  UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                  url.pathExtension == "opml" else { continue }
+            try? fm.removeItem(at: url)
+        }
+        return true
     }
 
     /// Load saved session state including window groups and drafts.
@@ -480,23 +462,9 @@ enum SessionState {
         }
     }
 
-    /// Remove a draft file when the user saves or closes the document.
-    static func cleanupDraft(at url: URL) {
-        guard url.path.contains("UntitledDrafts") else { return }
-        try? FileManager.default.removeItem(at: url)
-        // Update the saved drafts list
-        var paths = UserDefaults.standard.stringArray(forKey: draftsKey) ?? []
-        paths.removeAll { $0 == url.path }
-        UserDefaults.standard.set(paths, forKey: draftsKey)
-    }
-
-    /// Remove all draft files (called when all drafts have been restored).
-    static func cleanupAllDrafts() {
+    static func keepUnreadableDraft(_ url: URL) {
         let paths = UserDefaults.standard.stringArray(forKey: draftsKey) ?? []
-        for path in paths {
-            try? FileManager.default.removeItem(atPath: path)
-        }
-        UserDefaults.standard.removeObject(forKey: draftsKey)
+        UserDefaults.standard.set(paths.filter { $0 != url.path }, forKey: draftsKey)
     }
 
     static var shouldShowWelcomeDocument: Bool {
@@ -510,7 +478,7 @@ enum SessionState {
     private static func cleanupWindowStores() {
         windowStores = windowStores.filter { _, ref in
             guard let window = ref.window, ref.store != nil else { return false }
-            return window.isVisible
+            return window.isVisible || window.tabGroup != nil || window.isMiniaturized
         }
     }
 
@@ -557,6 +525,7 @@ extension FocusedValues {
 
 struct DocumentWindowView: View {
     @State private var store = OutlineStore()
+    @State private var didLoadDocument = false
     @Environment(\.openWindow) private var openWindow
 
     private static var isFirstWindow = true
@@ -566,6 +535,8 @@ struct DocumentWindowView: View {
             .focusedSceneValue(\.activeStore, store)
             .focusedSceneValue(\.openWindowAction, openWindow)
             .onAppear {
+                guard !didLoadDocument else { return }
+                didLoadDocument = true
                 SessionState.cachedOpenWindow = openWindow
                 // If a StrataDocument was queued for this window, adopt its store.
                 if let pendingDoc = StrataDocumentController.dequeuePendingDocument() {
@@ -581,27 +552,22 @@ struct DocumentWindowView: View {
                     store.loadUntitledCopy(root: copy.root, displayName: copy.displayName)
                     wrapStoreInDocument()
                     store.document?.displayName = (copy.displayName as NSString).deletingPathExtension
+                    store.document?.updateChangeCount(.changeDone)
                 } else if let item = SessionState.pendingRestoreItems.first {
                     // This window was created during session restoration
                     SessionState.pendingRestoreItems.removeFirst()
                     if item.isDraft {
                         loadDraft(from: item.url)
                     } else {
-                        store.loadFile(from: item.url)
-                        wrapStoreInDocument(url: item.url)
+                        openContents(at: item.url)
                     }
                 } else if let url = SessionState.pendingRestoreURLs.first {
                     // Legacy restore path
                     SessionState.pendingRestoreURLs.removeFirst()
-                    store.loadFile(from: url)
-                    wrapStoreInDocument(url: url)
+                    openContents(at: url)
                 } else if let url = SessionState.pendingRestoreDrafts.first {
                     SessionState.pendingRestoreDrafts.removeFirst()
                     loadDraft(from: url)
-                } else if let url = SessionState.pendingWorkflowyImportURLs.first {
-                    SessionState.pendingWorkflowyImportURLs.removeFirst()
-                    store.loadWorkflowyOPMLImport(from: url)
-                    wrapStoreInDocument()
                 } else {
                     // Untitled new tab — wrap in a StrataDocument
                     wrapStoreInDocument()
@@ -618,37 +584,37 @@ struct DocumentWindowView: View {
         store = doc.store
     }
 
-    /// Wrap the current store in a StrataDocument so NSDocument tracks it.
-    /// If a URL is provided, it becomes the document's file URL.
-    private func wrapStoreInDocument(url: URL? = nil) {
-        if store.document == nil {
-            let doc = StrataDocument(store: store)
-            if let url {
-                doc.fileURL = url
-                doc.fileType = "org.opml.opml"
-            }
-            NSDocumentController.shared.addDocument(doc)
-        } else if let url {
-            store.document?.fileURL = url
-            store.document?.fileType = "org.opml.opml"
+    private func wrapStoreInDocument() {
+        guard store.document == nil else { return }
+        NSDocumentController.shared.addDocument(StrataDocument(store: store))
+    }
+
+    private func openContents(at url: URL) {
+        wrapStoreInDocument()
+        guard let doc = store.document else { return }
+        do {
+            try doc.openContents(at: url)
+            NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        } catch {
+            DispatchQueue.main.async { NSApp.presentError(error) }
         }
     }
 
-    /// Load a draft file as an untitled document, then clean up the draft.
     private func loadDraft(from draftURL: URL) {
-        guard let data = try? Data(contentsOf: draftURL),
-              let root = try? OPMLService.parse(data: data) else {
+        do {
+            store.root = try OPMLService.parse(data: Data(contentsOf: draftURL))
+        } catch {
+            // Exclude the unreadable file from automatic draft cleanup.
+            SessionState.keepUnreadableDraft(draftURL)
             wrapStoreInDocument()
+            DispatchQueue.main.async { NSApp.presentError(error) }
             return
         }
-        store.root = root
         store.ensureEditableRoot()
         store.resetViewState()
         wrapStoreInDocument()
         // Mark as dirty so the user is prompted to save
         store.document?.updateChangeCount(.changeDone)
-        // Remove the draft file now that content is loaded
-        SessionState.cleanupDraft(at: draftURL)
     }
 
     /// Restore previously open documents: load saved session state, open additional
@@ -670,8 +636,7 @@ struct DocumentWindowView: View {
             if firstEntry.isDraft {
                 loadDraft(from: firstEntry.url)
             } else {
-                store.loadFile(from: firstEntry.url)
-                wrapStoreInDocument(url: firstEntry.url)
+                openContents(at: firstEntry.url)
             }
 
             // Queue remaining tabs in the first group
@@ -698,8 +663,6 @@ struct DocumentWindowView: View {
                 }
             }
 
-            // Clean up any remaining draft files not referenced
-            SessionState.cleanupAllDrafts()
             return
         }
 
@@ -719,16 +682,15 @@ struct DocumentWindowView: View {
     private func openQueuedURLs() {
         let urls = SessionState.consumePendingOpenURLs()
         guard !urls.isEmpty else { return }
-        openURLs(urls, preferCurrentWindow: store.document?.fileURL == nil)
+        openURLs(urls, preferCurrentWindow: store.canReuseForOpening)
     }
 
     private func openURLs(_ urls: [URL], preferCurrentWindow: Bool) {
         guard let first = urls.first else { return }
         let remaining: ArraySlice<URL>
 
-        if preferCurrentWindow && store.document?.fileURL == nil {
-            store.loadFile(from: first)
-            wrapStoreInDocument(url: first)
+        if preferCurrentWindow && store.canReuseForOpening {
+            openContents(at: first)
             remaining = urls.dropFirst()
         } else {
             remaining = urls[...]
@@ -805,7 +767,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Save while document windows are still visible. Waiting for
         // applicationWillTerminate can be too late after AppKit starts teardown.
-        SessionState.saveOpenDocuments()
+        guard SessionState.saveOpenDocuments() else {
+            let alert = NSAlert()
+            alert.messageText = "Strata couldn’t save the open session."
+            alert.informativeText = "Save your documents before quitting."
+            alert.runModal()
+            return .terminateCancel
+        }
         return .terminateNow
     }
 
@@ -844,7 +812,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - App
 
+#if !STRATA_TESTS
 @main
+#endif
 struct StrataApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @FocusedValue(\.activeStore) var activeStore
@@ -864,7 +834,7 @@ struct StrataApp: App {
                     // Route to field editor's undo when editing text,
                     // otherwise use the store's snapshot undo for structural changes
                     if let textView = activeFieldEditor() {
-                        if activeStore?.shouldRouteStructuralUndoToStore == true {
+                        if textView is AppKitOutlineEditorTextView && textView.undoManager?.canUndo != true {
                             activeStore?.undo()
                             return
                         }
@@ -877,7 +847,7 @@ struct StrataApp: App {
 
                 Button("Redo") {
                     if let textView = activeFieldEditor() {
-                        if activeStore?.shouldRouteStructuralRedoToStore == true {
+                        if textView is AppKitOutlineEditorTextView && textView.undoManager?.canRedo != true {
                             activeStore?.redo()
                             return
                         }
@@ -945,8 +915,16 @@ struct StrataApp: App {
                 }
                 .keyboardShortcut("o")
 
-                Button("Import from Workflowy OPML...") {
+                Button("Import from Workflowy OPML…") {
                     importWorkflowyOPMLAsTab()
+                }
+                Button("Import Workflowy OPML from Clipboard") {
+                    importWorkflowy {
+                        guard let text = NSPasteboard.general.string(forType: .string) else {
+                            throw OPMLService.ParseError.invalidOutline
+                        }
+                        return Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+                    }
                 }
 
                 Menu("Open Recent") {
@@ -988,7 +966,11 @@ struct StrataApp: App {
 
                 Button("Revert to Saved") {
                     if let doc = activeStore?.document, let url = doc.fileURL {
-                        try? doc.revert(toContentsOf: url, ofType: doc.fileType ?? "org.opml.opml")
+                        do {
+                            try doc.revert(toContentsOf: url, ofType: doc.fileType ?? "org.opml.opml")
+                        } catch {
+                            NSApp.presentError(error)
+                        }
                     }
                 }
                 .disabled(activeStore?.document?.fileURL == nil)
@@ -1161,7 +1143,7 @@ struct StrataApp: App {
 
                 Button("Zoom In") {
                     if let store = activeStore,
-                       let focusedId = store.pendingFocusId ?? store.currentRoot.children.first?.id {
+                       let focusedId = store.noteToggleFallbackNodeId {
                         store.zoomIn(nodeId: focusedId)
                     }
                 }
@@ -1217,7 +1199,7 @@ struct StrataApp: App {
         panel.canChooseDirectories = false
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        openWorkflowyImportURLAsTab(url)
+        importWorkflowy { try Data(contentsOf: url) }
     }
 
     private func openNewWindow() {
@@ -1234,10 +1216,6 @@ struct StrataApp: App {
     }
 
     private func openUntitledTab() {
-        if let store = activeStore, store.document?.fileURL == nil, store.root.children.count == 1, store.root.children[0].text.isEmpty {
-            return
-        }
-
         guard let openWindow = openWindowAction else { return }
         let doc = StrataDocument()
         NSDocumentController.shared.addDocument(doc)
@@ -1359,68 +1337,48 @@ struct StrataApp: App {
         window.performClose(nil)
     }
 
-    /// Load a URL — reuse the current window if untitled, otherwise open a new tab.
     private func openURLAsTab(_ url: URL) {
         let fileURL = url.standardizedFileURL
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            let alert = NSAlert()
-            alert.messageText = "The document \"\(fileURL.lastPathComponent)\" could not be opened."
-            alert.informativeText = "The file cannot be found."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
+        if let existing = NSDocumentController.shared.documents.first(where: { $0.fileURL?.standardizedFileURL == fileURL }) {
+            existing.showWindows()
             return
         }
-
-        let targetStore = activeStore ?? SessionState.bestActiveStore()
-        if let store = targetStore, store.document?.fileURL == nil {
-            // Current window is untitled -- load into it
-            store.loadFile(from: fileURL)
-            store.document?.fileURL = fileURL
-            store.document?.fileType = "org.opml.opml"
+        do {
+            try presentDocument { try $0.openContents(at: fileURL) }
             NSDocumentController.shared.noteNewRecentDocumentURL(fileURL)
             recentFilesVersion += 1
-        } else if let openWindow = openWindowAction {
-            // Current window has a file — open in a new tab
-            // Check if already open
-            if let existingDoc = NSDocumentController.shared.documents.first(where: { $0.fileURL?.standardizedFileURL == fileURL }) as? StrataDocument {
-                existingDoc.showWindows()
-            } else {
-                let doc = StrataDocument()
-                doc.store.loadFile(from: fileURL)
-                doc.fileURL = fileURL
-                doc.fileType = "org.opml.opml"
-                NSDocumentController.shared.addDocument(doc)
-                NSDocumentController.shared.noteNewRecentDocumentURL(fileURL)
-                StrataDocumentController.enqueuePendingDocument(doc)
-                WindowTabCoordinator.requestNextWindowAsTab()
-                openWindow(id: "main")
-            }
-            recentFilesVersion += 1
-        } else {
-            // Fallback for menu/native recent paths where SwiftUI focused values are unavailable.
-            SessionState.queueOpenURLs([fileURL])
-            AppWindowBootstrap.openWindowIfNeeded()
+        } catch {
+            NSApp.presentError(error)
         }
     }
 
-    private func openWorkflowyImportURLAsTab(_ url: URL) {
-        let fileURL = url.standardizedFileURL
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            NSSound.beep()
+    private func importWorkflowy(read: () throws -> Data) {
+        do {
+            let data = try read()
+            try presentDocument { try $0.importWorkflowy(data) }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn’t import the Workflowy outline"
+            alert.informativeText = error.localizedDescription + "\nChoose OPML in Workflowy’s Export menu and try again."
+            alert.runModal()
+        }
+    }
+
+    private func presentDocument(load: (StrataDocument) throws -> Void) throws {
+        if let store = activeStore ?? SessionState.bestActiveStore(),
+           store.canReuseForOpening, let doc = store.document {
+            try load(doc)
             return
         }
-
-        let targetStore = activeStore ?? SessionState.bestActiveStore()
-        if let store = targetStore, store.document?.fileURL == nil {
-            store.loadWorkflowyOPMLImport(from: fileURL)
-        } else if let openWindow = openWindowAction {
-            WindowTabCoordinator.requestNextWindowAsTab()
-            SessionState.pendingWorkflowyImportURLs.append(fileURL)
-            openWindow(id: "main")
+        let doc = StrataDocument()
+        try load(doc)
+        NSDocumentController.shared.addDocument(doc)
+        StrataDocumentController.enqueuePendingDocument(doc)
+        WindowTabCoordinator.requestNextWindowAsTab()
+        if let action = openWindowAction ?? SessionState.cachedOpenWindow {
+            action(id: "main")
         } else {
-            SessionState.pendingWorkflowyImportURLs.append(fileURL)
-            AppWindowBootstrap.openWindowIfNeeded()
+            AppWindowBootstrap.openWindow()
         }
     }
 

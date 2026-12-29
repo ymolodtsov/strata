@@ -3,8 +3,18 @@ import Foundation
 enum OPMLService {
     private static let maxPrettyPrintIndent = 64
 
-    enum ParseError: Error {
+    enum ParseError: LocalizedError {
         case invalidXML
+        case invalidOutline
+        case emptyImport
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidXML: return "The XML is incomplete or malformed."
+            case .invalidOutline: return "Expected an OPML document with a body containing outline items."
+            case .emptyImport: return "This export contains no outline items."
+            }
+        }
     }
 
     enum ParseMode {
@@ -65,8 +75,6 @@ enum OPMLService {
         while let event = stack.popLast() {
             switch event {
             case let .node(node, depth):
-                guard !isEmptyLeaf(node) else { continue }
-
                 let pad = String(repeating: "  ", count: min(depth, maxPrettyPrintIndent))
                 let attrs = outlineAttributes(for: node)
 
@@ -108,14 +116,6 @@ enum OPMLService {
         return attrs
     }
 
-    private static func isEmptyLeaf(_ node: OutlineNode) -> Bool {
-        node.text.isEmpty &&
-        node.note.isEmpty &&
-        node.formatting.isEmpty &&
-        node.children.isEmpty &&
-        !node.isDone
-    }
-
     private static func escapeXML(_ string: String) -> String {
         guard string.rangeOfCharacter(from: xmlEscapedCharacters) != nil else {
             return string
@@ -127,9 +127,12 @@ enum OPMLService {
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&apos;")
+            .replacingOccurrences(of: "\n", with: "&#10;")
+            .replacingOccurrences(of: "\r", with: "&#13;")
+            .replacingOccurrences(of: "\t", with: "&#9;")
     }
 
-    private static let xmlEscapedCharacters = CharacterSet(charactersIn: "&<>\"'")
+    private static let xmlEscapedCharacters = CharacterSet(charactersIn: "&<>\"'\n\r\t")
 }
 
 // MARK: - XML Parser
@@ -139,9 +142,13 @@ private class OPMLParser: NSObject, XMLParserDelegate {
     private let mode: OPMLService.ParseMode
     private var root: OutlineNode
     private var nodeStack: [OutlineNode] = []
+    private var depth = 0
+    private var sawBody = false
+    private var invalidStructure = false
     private var inBody = false
     private var inHead = false
     private var inTitle = false
+    private var sawTitle = false
     private var titleBuffer = ""
 
     init(data: Data, mode: OPMLService.ParseMode) {
@@ -154,11 +161,15 @@ private class OPMLParser: NSObject, XMLParserDelegate {
     func parse() throws -> OutlineNode {
         let parser = XMLParser(data: data)
         parser.delegate = self
-        guard parser.parse() else {
-            throw parser.parserError ?? OPMLService.ParseError.invalidXML
+        parser.shouldResolveExternalEntities = false
+        let success = parser.parse()
+        guard !invalidStructure else { throw OPMLService.ParseError.invalidOutline }
+        guard success, parser.parserError == nil, depth == 0 else {
+            throw OPMLService.ParseError.invalidXML
         }
-        // Apply parsed title to root
-        if !titleBuffer.isEmpty {
+        guard sawBody else { throw OPMLService.ParseError.invalidOutline }
+        if mode == .workflowy && root.children.isEmpty { throw OPMLService.ParseError.emptyImport }
+        if sawTitle {
             root.text = titleBuffer
         }
         return root
@@ -167,16 +178,27 @@ private class OPMLParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName: String?,
                 attributes attributeDict: [String: String] = [:]) {
-        if elementName == "head" {
+        depth += 1
+        if (depth == 1 && elementName != "opml") ||
+            (elementName == "body" && (depth != 2 || sawBody)) ||
+            (elementName == "outline" && (!inBody || depth != nodeStack.count + 2)) ||
+            (mode == .workflowy && inBody && elementName != "outline") {
+            invalidStructure = true
+            parser.abortParsing()
+            return
+        }
+        if depth == 2 && elementName == "head" {
             inHead = true
             return
         }
-        if inHead && elementName == "title" {
+        if depth == 3 && inHead && elementName == "title" {
+            sawTitle = true
             inTitle = true
             titleBuffer = ""
             return
         }
         if elementName == "body" {
+            sawBody = true
             inBody = true
             nodeStack = [root]
             return
@@ -184,7 +206,14 @@ private class OPMLParser: NSObject, XMLParserDelegate {
 
         guard inBody, elementName == "outline" else { return }
 
-        let importedNodeText = importedText(from: attributeDict["text"] ?? "")
+        if mode == .workflowy && attributeDict["text"] == nil && attributeDict["title"] == nil &&
+            attributeDict["_note"] == nil && attributeDict["note"] == nil {
+            invalidStructure = true
+            parser.abortParsing()
+            return
+        }
+        let rawText = attributeDict["text"] ?? attributeDict["title"] ?? ""
+        let importedNodeText = importedText(from: rawText)
         let text = importedNodeText.text
         var formatting: [TextFormattingSpan]
         if let json = attributeDict["_strata_formatting"],
@@ -195,11 +224,12 @@ private class OPMLParser: NSObject, XMLParserDelegate {
             formatting = importedNodeText.formatting
         }
         let rawNote = attributeDict["_note"] ?? attributeDict["note"] ?? ""
-        let note = importedText(from: rawNote).text
+        let note = importedText(from: rawNote, isNote: true).text
         let isDone = isTruthy(attributeDict["_complete"]) ||
             isTruthy(attributeDict["complete"]) ||
-            isTruthy(attributeDict["completed"])
-        let isCollapsed = attributeDict["_collapsed"] == "true"
+            isTruthy(attributeDict["completed"]) ||
+            isTruthy(attributeDict["_completed"])
+        let isCollapsed = isTruthy(attributeDict["_collapsed"])
 
         let node = OutlineNode(
             text: text,
@@ -225,11 +255,12 @@ private class OPMLParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String,
                 namespaceURI: String?, qualifiedName: String?) {
-        if elementName == "title" && inHead {
+        defer { depth -= 1 }
+        if depth == 3 && elementName == "title" && inHead {
             inTitle = false
             return
         }
-        if elementName == "head" {
+        if depth == 2 && elementName == "head" {
             inHead = false
             return
         }
@@ -238,16 +269,16 @@ private class OPMLParser: NSObject, XMLParserDelegate {
             return
         }
         if inBody && elementName == "outline" {
-            nodeStack.removeLast()
+            if nodeStack.count > 1 { nodeStack.removeLast() }
         }
     }
 
-    private func importedText(from rawText: String) -> (text: String, formatting: [TextFormattingSpan]) {
+    private func importedText(from rawText: String, isNote: Bool = false) -> (text: String, formatting: [TextFormattingSpan]) {
         switch mode {
         case .standard:
             return (rawText, [])
         case .workflowy:
-            return parseInlineHTMLMarkup(rawText)
+            return parseInlineHTMLMarkup(rawText, isNote: isNote)
         }
     }
 
@@ -261,13 +292,6 @@ private class OPMLParser: NSObject, XMLParserDelegate {
         }
     }
 
-    private struct OpenFormattingTag {
-        let tagName: String
-        let kind: TextFormattingKind
-        let location: Int
-        let url: String?
-    }
-
     private struct ParsedTag {
         let name: String
         let isClosing: Bool
@@ -275,79 +299,99 @@ private class OPMLParser: NSObject, XMLParserDelegate {
         let attributes: [String: String]
     }
 
-    private func parseInlineHTMLMarkup(_ source: String) -> (text: String, formatting: [TextFormattingSpan]) {
-        guard source.contains("<") else { return (source, []) }
+    // XMLParser has already decoded the XML layer. Tokenize first, then decode
+    // entities in text runs so a literal "&lt;b&gt;" never becomes markup.
+    private static let tagPattern = try! NSRegularExpression(
+        pattern: #"</?(?:b|strong|i|em|u|mark|span|a|br|time|code|s|strike|del|mention)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>"#,
+        options: .caseInsensitive
+    )
+    private static let entityPattern = try! NSRegularExpression(
+        pattern: #"&(?:lt|gt|amp|quot|apos|nbsp|#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,8});"#
+    )
 
+    private func decodeEntities(_ string: String) -> String {
+        guard string.contains("&") else { return string }
+        let source = string as NSString
+        var output = ""
+        var start = 0
+        Self.entityPattern.enumerateMatches(in: string, range: NSRange(location: 0, length: source.length)) { match, _, _ in
+            guard let range = match?.range else { return }
+            let entity = source.substring(with: range)
+            let replacement: String
+            switch entity {
+            case "&lt;": replacement = "<"
+            case "&gt;": replacement = ">"
+            case "&amp;": replacement = "&"
+            case "&quot;": replacement = "\""
+            case "&apos;": replacement = "'"
+            case "&nbsp;": replacement = "\u{00a0}"
+            default:
+                let digits = entity.dropFirst(2).dropLast()
+                let hex = digits.first == "x" || digits.first == "X"
+                guard let value = UInt32(digits.dropFirst(hex ? 1 : 0), radix: hex ? 16 : 10),
+                      let scalar = UnicodeScalar(value),
+                      value == 9 || value == 10 || value == 13 || (value >= 32 && value != 0xfffe && value != 0xffff)
+                else { return }
+                replacement = String(scalar)
+            }
+            output += source.substring(with: NSRange(location: start, length: range.location - start))
+            output += replacement
+            start = NSMaxRange(range)
+        }
+        return output + source.substring(from: start)
+    }
+
+    private func parseInlineHTMLMarkup(_ source: String, isNote: Bool) -> (text: String, formatting: [TextFormattingSpan]) {
+        guard source.contains("<") else { return (decodeEntities(source), []) }
+        let input = source as NSString
         var text = ""
         var formatting: [TextFormattingSpan] = []
-        var openTags: [OpenFormattingTag] = []
-        var index = source.startIndex
-        var parsedKnownTag = false
+        var openTags: [(tag: ParsedTag, start: Int)] = []
+        var cursor = 0
 
-        func currentLocation() -> Int {
-            (text as NSString).length
-        }
-
-        func appendText(_ segment: Substring) {
-            text += String(segment).replacingOccurrences(of: "&nbsp;", with: " ")
-        }
-
-        while index < source.endIndex {
-            guard let tagStart = source[index...].firstIndex(of: "<") else {
-                appendText(source[index...])
-                break
+        func close(_ tag: ParsedTag, from start: Int) {
+            let length = text.utf16.count - start
+            let href = tag.attributes["href"]
+            if tag.name == "mention", let id = tag.attributes["id"], start <= text.utf16.count,
+               (text as NSString).substring(from: start).trimmingCharacters(in: .whitespaces).isEmpty {
+                text = (text as NSString).substring(to: start) + "@" + id
+                return
             }
-
-            if index < tagStart {
-                appendText(source[index..<tagStart])
-            }
-
-            guard let tagEnd = source[tagStart...].firstIndex(of: ">") else {
-                appendText(source[tagStart...])
-                break
-            }
-
-            let rawTag = source[source.index(after: tagStart)..<tagEnd]
-            if let tag = parseTag(rawTag) {
-                if tag.name == "br" {
-                    text += "\n"
-                    parsedKnownTag = true
-                } else {
-                    let kinds = formattingKinds(for: tag.name, attributes: tag.attributes)
-                    if !kinds.isEmpty {
-                        parsedKnownTag = true
-                        if tag.isClosing {
-                            closeTag(named: tag.name, currentLocation: currentLocation(), openTags: &openTags, formatting: &formatting)
-                        } else if !tag.isSelfClosing {
-                            for kind in kinds {
-                                openTags.append(OpenFormattingTag(
-                                    tagName: tag.name,
-                                    kind: kind,
-                                    location: currentLocation(),
-                                    url: kind == .link ? tag.attributes["href"] : nil
-                                ))
-                            }
-                        }
-                    }
+            guard length > 0 else { return }
+            if isNote {
+                // Strata notes are plain text. Keep a labeled link's destination.
+                if tag.name == "a", let href, !href.isEmpty, (text as NSString).substring(from: start) != href {
+                    text += " (\(href))"
                 }
-            } else {
-                text += source[tagStart...tagEnd]
+                return
             }
-
-            index = source.index(after: tagEnd)
+            for kind in formattingKinds(for: tag.name, attributes: tag.attributes) {
+                formatting.append(TextFormattingSpan(kind: kind, location: start, length: length,
+                                                     url: kind == .link ? href : nil))
+            }
         }
 
-        let endLocation = currentLocation()
-        while let openTag = openTags.popLast() {
-            appendSpan(openTag, endLocation: endLocation, to: &formatting)
+        for match in Self.tagPattern.matches(in: source, range: NSRange(location: 0, length: input.length)) {
+            let range = match.range
+            text += decodeEntities(input.substring(with: NSRange(location: cursor, length: range.location - cursor)))
+            cursor = NSMaxRange(range)
+            let raw = input.substring(with: range).dropFirst().dropLast()
+            guard let tag = parseTag(raw) else { continue }
+            if tag.name == "br" {
+                text += "\n"
+            } else if tag.isClosing {
+                if let index = openTags.lastIndex(where: { $0.tag.name == tag.name }) {
+                    let opening = openTags.remove(at: index)
+                    close(opening.tag, from: opening.start)
+                }
+            } else if !tag.isSelfClosing {
+                openTags.append((tag, text.utf16.count))
+            }
         }
-
-        guard parsedKnownTag else { return (source, []) }
-        let textLength = (text as NSString).length
-        let normalizedFormatting = formatting
-            .filter { !isWorkflowyTagLink($0, in: text) }
-            .normalized(forTextLength: textLength)
-        return (text, normalizedFormatting)
+        text += decodeEntities(input.substring(from: cursor))
+        for opening in openTags.reversed() { close(opening.tag, from: opening.start) }
+        return (text, formatting.filter { !isWorkflowyTagLink($0, in: text) }
+            .normalized(forTextLength: text.utf16.count))
     }
 
     private func parseTag(_ rawTag: Substring) -> ParsedTag? {
@@ -433,7 +477,7 @@ private class OPMLParser: NSObject, XMLParserDelegate {
                 }
                 value = String(source[valueStart..<index])
             }
-            attributes[key] = value
+            attributes[key] = decodeEntities(value)
         }
 
         return attributes
@@ -448,7 +492,8 @@ private class OPMLParser: NSObject, XMLParserDelegate {
         case "u":
             return [.underline]
         case "mark":
-            return [.highlight]
+            let classes = attributes["class"]?.split(separator: " ") ?? []
+            return classes.contains(where: { $0.hasPrefix("c-") }) ? [] : [.highlight]
         case "span":
             let style = attributes["style"]?.lowercased() ?? ""
             let cssClass = attributes["class"]?.lowercased() ?? ""
@@ -471,39 +516,6 @@ private class OPMLParser: NSObject, XMLParserDelegate {
         default:
             return []
         }
-    }
-
-    private func closeTag(
-        named tagName: String,
-        currentLocation: Int,
-        openTags: inout [OpenFormattingTag],
-        formatting: inout [TextFormattingSpan]
-    ) {
-        var didCloseTrailingTags = false
-        while let openTag = openTags.last, openTag.tagName == tagName {
-            appendSpan(openTags.removeLast(), endLocation: currentLocation, to: &formatting)
-            didCloseTrailingTags = true
-        }
-        if didCloseTrailingTags { return }
-
-        guard let index = openTags.lastIndex(where: { $0.tagName == tagName }) else { return }
-        let openTag = openTags.remove(at: index)
-        appendSpan(openTag, endLocation: currentLocation, to: &formatting)
-    }
-
-    private func appendSpan(
-        _ openTag: OpenFormattingTag,
-        endLocation: Int,
-        to formatting: inout [TextFormattingSpan]
-    ) {
-        let length = endLocation - openTag.location
-        guard length > 0 else { return }
-        formatting.append(TextFormattingSpan(
-            kind: openTag.kind,
-            location: openTag.location,
-            length: length,
-            url: openTag.url
-        ))
     }
 
     private func isWorkflowyTagLink(_ span: TextFormattingSpan, in text: String) -> Bool {

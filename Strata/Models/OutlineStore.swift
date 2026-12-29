@@ -137,7 +137,7 @@ class OutlineStore {
     }
 
     private func pushUndoSnapshot() {
-        let snap = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: pendingFocusId)
+        let snap = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: editingNodeId ?? pendingFocusId)
         undoStack.append(snap)
         if undoStack.count > Self.maxUndoLevels {
             undoStack.removeFirst()
@@ -153,7 +153,7 @@ class OutlineStore {
             pendingStructuralUndoRouteCount -= 1
             pendingStructuralRedoRouteCount += 1
         }
-        let current = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: pendingFocusId)
+        let current = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: editingNodeId ?? pendingFocusId)
         redoStack.append(current)
         restoreSnapshot(snap)
         document?.updateChangeCount(.changeUndone)
@@ -165,7 +165,7 @@ class OutlineStore {
             pendingStructuralRedoRouteCount -= 1
             pendingStructuralUndoRouteCount += 1
         }
-        let current = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: pendingFocusId)
+        let current = UndoSnapshot(root: root.snapshot(), zoomPath: zoomPath, focusedId: editingNodeId ?? pendingFocusId)
         undoStack.append(current)
         restoreSnapshot(snap)
         document?.updateChangeCount(.changeRedone)
@@ -190,9 +190,17 @@ class OutlineStore {
 
     func resetViewState() {
         zoomPath = []
+        searchQuery = ""
+        isSearchActive = false
+        editingNoteId = nil
+        pendingNoteFocusId = nil
+        editingNodeId = nil
+        focusedEditorNodeId = nil
+        pendingStructuralUndoRouteCount = 0
+        pendingStructuralRedoRouteCount = 0
+        clearSelection()
         undoStack.removeAll()
         redoStack.removeAll()
-        selectedNodeIds.removeAll()
         draggedNodeIds.removeAll()
         dropTargetId = nil
         dropAsChild = false
@@ -218,7 +226,7 @@ class OutlineStore {
         root = OutlineNode(text: "Home", children: [
             OutlineNode(text: "")
         ])
-        root.children.first?.parent = root
+        requestFocus(root.children.first?.id, scroll: false)
     }
 
     init(root: OutlineNode) {
@@ -277,10 +285,11 @@ class OutlineStore {
 
     /// Remove the empty placeholder child created when zooming into a leaf node
     private func cleanupEmptyZoomChild() {
+        guard !zoomPath.isEmpty else { return }
         let leaving = currentRoot
         if leaving.children.count == 1,
            let only = leaving.children.first,
-           only.text.isEmpty && only.children.isEmpty {
+           only.text.isEmpty && only.note.isEmpty && !only.isDone && only.children.isEmpty {
             leaving.children.removeAll()
         }
     }
@@ -979,11 +988,9 @@ class OutlineStore {
     }
 
     func pasteAfterSelection() {
-        let visible = visibleNodes()
-        if let lastIdx = visible.indices.last(where: { selectedNodeIds.contains(visible[$0].node.id) }) {
-            let afterId = visible[lastIdx].node.id
+        if let afterId = topLevelSelectedNodes().last?.id {
             pasteNodes(after: afterId, selectInserted: true)
-        } else if let last = visible.last {
+        } else if let last = visibleNodes().last {
             pasteNodes(after: last.node.id, selectInserted: true)
         }
     }
@@ -1080,13 +1087,12 @@ class OutlineStore {
     func canDrop(on targetId: UUID) -> Bool {
         guard !draggedNodeIds.isEmpty else { return false }
 
-        for id in draggedNodeIds {
-            if id == targetId { return false }
-            if let node = root.find(id: id), node.find(id: targetId) != nil {
-                return false
-            }
+        guard let target = root.find(id: targetId), target.parent != nil else { return false }
+        var ancestor: OutlineNode? = target
+        while let node = ancestor {
+            if draggedNodeIds.contains(node.id) { return false }
+            ancestor = node.parent
         }
-
         return true
     }
 
@@ -1203,7 +1209,7 @@ class OutlineStore {
         let newNode = OutlineNode(text: afterText, formatting: splitFormatting.after)
         newNode.parent = parent
         parent.children.insert(newNode, at: index + 1)
-        requestFocus(newNode.id, cursorPosition: 0, scroll: false)
+        requestFocus(newNode.id, cursorPosition: 0, scroll: true)
         scheduleSave()
     }
 
@@ -1341,9 +1347,7 @@ class OutlineStore {
     }
 
     func indentSelected() {
-        let selected = visibleNodes()
-            .map(\.node.id)
-            .filter { selectedNodeIds.contains($0) }
+        let selected = topLevelSelectedNodes().map(\.id)
         guard !selected.isEmpty else { return }
         guard selected.contains(where: { canIndent(nodeId: $0) }) else { return }
 
@@ -1358,9 +1362,7 @@ class OutlineStore {
     }
 
     func unindentSelected() {
-        let selected = visibleNodes()
-            .map(\.node.id)
-            .filter { selectedNodeIds.contains($0) }
+        let selected = topLevelSelectedNodes().map(\.id)
             .reversed()
         guard !selected.isEmpty else { return }
         guard selected.contains(where: { canUnindent(nodeId: $0) }) else { return }
@@ -1442,79 +1444,21 @@ class OutlineStore {
     // MARK: - Persistence
 
     func scheduleSave() {
+        if !redoStack.isEmpty {
+            redoStack.removeAll()
+            pendingStructuralRedoRouteCount = 0
+        }
         treeModifiedSinceLastSnapshot = true
         document?.updateChangeCount(.changeDone)
     }
 
-    /// Load file content into this store, replacing the current tree.
-    /// Does not manage file paths or document association -- the caller
-    /// (DocumentWindowView) is responsible for wrapping in a StrataDocument.
-    func loadFile(from url: URL) {
-        guard let loaded = Self.loadDocument(from: url) else { return }
-
-        root = loaded.root
-        ensureEditableRoot()
-        zoomPath = []
-        undoStack.removeAll()
-        redoStack.removeAll()
-        selectedNodeIds.removeAll()
-        draggedNodeIds.removeAll()
-        dropTargetId = nil
-        dropAsChild = false
-        treeModifiedSinceLastSnapshot = true
-        requestFocus(root.children.first?.id, scroll: false)
-        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+    var isBlank: Bool {
+        guard root.children.count == 1, let node = root.children.first else { return false }
+        return node.text.isEmpty && node.note.isEmpty && node.children.isEmpty && !node.isDone
     }
 
-    struct LoadedDocument {
-        let root: OutlineNode
-        let savesBackToOriginalURL: Bool
-        let displayName: String?
-    }
-
-    static func loadDocument(from url: URL, opmlMode: OPMLService.ParseMode = .standard, savesOPMLBackToOriginal: Bool = true) -> LoadedDocument? {
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else { return nil }
-
-        let ext = url.pathExtension.lowercased()
-        if ext == "opml" {
-            guard let root = try? OPMLService.parse(data: data, mode: opmlMode) else { return nil }
-            let title = url.deletingPathExtension().lastPathComponent
-            return LoadedDocument(
-                root: root,
-                savesBackToOriginalURL: savesOPMLBackToOriginal,
-                displayName: savesOPMLBackToOriginal ? nil : "\(title).opml"
-            )
-        }
-
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
-            return nil
-        }
-
-        let isMarkdown = ext == "md" || ext == "markdown"
-        let title = url.deletingPathExtension().lastPathComponent
-        let root = parseOutlineText(text, title: title, markdown: isMarkdown)
-        return LoadedDocument(root: root, savesBackToOriginalURL: false, displayName: "\(title).opml")
-    }
-
-    func loadWorkflowyOPMLImport(from url: URL) {
-        guard let loaded = Self.loadDocument(
-            from: url,
-            opmlMode: .workflowy,
-            savesOPMLBackToOriginal: false
-        ) else { return }
-
-        root = loaded.root
-        ensureEditableRoot()
-        zoomPath = []
-        undoStack.removeAll()
-        redoStack.removeAll()
-        selectedNodeIds.removeAll()
-        draggedNodeIds.removeAll()
-        dropTargetId = nil
-        dropAsChild = false
-        treeModifiedSinceLastSnapshot = true
-        requestFocus(root.children.first?.id, scroll: false)
+    var canReuseForOpening: Bool {
+        document?.fileURL == nil && document?.isDocumentEdited != true && isBlank
     }
 
     static func parseOutlineText(_ text: String, title: String, markdown: Bool) -> OutlineNode {
@@ -1692,7 +1636,11 @@ class OutlineStore {
         }
 
         if panel.runModal() == .OK, let url = panel.url {
-            try? content.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSApp.presentError(error)
+            }
         }
     }
 }

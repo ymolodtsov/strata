@@ -61,8 +61,10 @@ final class AppKitOutlineScrollView: NSScrollView {
     }
 
     private func reloadOutline() {
-        let width = max(contentView.bounds.width, bounds.width, 1)
-        outlineView.reloadData(availableWidth: width, visibleRect: contentView.bounds)
+        let width = max(contentView.bounds.width, bounds.width)
+        // SwiftUI can call updateNSView before the first layout. Read the
+        // observable model then too, so subsequent edits invalidate this view.
+        outlineView.reloadData(availableWidth: width > 0 ? width : 720, visibleRect: contentView.bounds)
     }
 
     @objc private func boundsDidChange() {
@@ -76,9 +78,40 @@ final class AppKitOutlineScrollView: NSScrollView {
 
 final class AppKitOutlineEditorTextView: NSTextView {
     weak var outlineView: AppKitOutlineDocumentView?
+    private let textUndoManager = UndoManager()
+    override var undoManager: UndoManager? { textUndoManager }
 
     var strataNodeId: UUID? {
         outlineView?.editingNodeId
+    }
+
+    // Only the just-typed closer triggers conversion. Imported text and paste
+    // are left alone, and the replacement stays in NSTextView's undo history.
+    private static let shortcuts: [(NSRegularExpression, TextFormattingKind)] = [
+        (try! NSRegularExpression(pattern: #"\*\*(\S(?:.*?\S)?)\*\*$"#), .bold),
+        (try! NSRegularExpression(pattern: #"==(\S(?:.*?\S)?)==$"#), .highlight),
+        (try! NSRegularExpression(pattern: #"(?<!\*)\*([^\s*](?:[^*]*?[^\s*])?)\*$"#), .italic)
+    ]
+
+    override func insertText(_ value: Any, replacementRange range: NSRange) {
+        let selection = range.location == NSNotFound ? selectedRange : range
+        if let closer = value as? String, closer == "*" || closer == "=",
+           !hasMarkedText(), selection.length == 0, let storage = textStorage,
+           selection.location <= storage.length {
+            let prefix = (storage.string as NSString).substring(to: selection.location) + closer
+            let full = NSRange(location: 0, length: prefix.utf16.count)
+            for (pattern, kind) in Self.shortcuts {
+                guard let match = pattern.firstMatch(in: prefix, range: full) else { continue }
+                let content = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: match.range(at: 1)))
+                OutlineTextField.applyFormatting([.init(kind: kind, location: 0, length: content.length)],
+                                                 to: content, baseFont: OutlineTextField.font)
+                let oldAttributes = typingAttributes
+                super.insertText(content, replacementRange: NSRange(location: match.range.location, length: match.range.length - 1))
+                typingAttributes = oldAttributes
+                return
+            }
+        }
+        super.insertText(value, replacementRange: range)
     }
 
     override func paste(_ sender: Any?) {
@@ -194,6 +227,7 @@ final class AppKitOutlineEditorTextView: NSTextView {
             return
         }
 
+        guard shouldChangeText(in: range, replacementString: nil) else { return }
         storage.beginEditing()
         switch kind {
         case .bold:
@@ -201,20 +235,20 @@ final class AppKitOutlineEditorTextView: NSTextView {
         case .italic:
             toggleFontTrait(.italicFontMask, in: range, storage: storage)
         case .underline:
-            if storage.attribute(.underlineStyle, at: range.location, effectiveRange: nil) == nil {
+            if storage.attribute(OutlineTextField.underlineAttribute, at: range.location, effectiveRange: nil) == nil {
                 storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
-                storage.addAttribute(OutlineTextField.formattingAttribute, value: kind.rawValue, range: range)
+                storage.addAttribute(OutlineTextField.underlineAttribute, value: true, range: range)
             } else {
                 storage.removeAttribute(.underlineStyle, range: range)
-                storage.removeAttribute(OutlineTextField.formattingAttribute, range: range)
+                storage.removeAttribute(OutlineTextField.underlineAttribute, range: range)
             }
         case .highlight:
-            if storage.attribute(.backgroundColor, at: range.location, effectiveRange: nil) == nil {
+            if storage.attribute(OutlineTextField.highlightAttribute, at: range.location, effectiveRange: nil) == nil {
                 storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.3), range: range)
-                storage.addAttribute(OutlineTextField.formattingAttribute, value: kind.rawValue, range: range)
+                storage.addAttribute(OutlineTextField.highlightAttribute, value: true, range: range)
             } else {
                 storage.removeAttribute(.backgroundColor, range: range)
-                storage.removeAttribute(OutlineTextField.formattingAttribute, range: range)
+                storage.removeAttribute(OutlineTextField.highlightAttribute, range: range)
             }
         case .link:
             storage.endEditing()
@@ -238,18 +272,18 @@ final class AppKitOutlineEditorTextView: NSTextView {
         case .underline:
             if attributes[.underlineStyle] == nil {
                 attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                attributes[OutlineTextField.formattingAttribute] = TextFormattingKind.underline.rawValue
+                attributes[OutlineTextField.underlineAttribute] = true
             } else {
                 attributes.removeValue(forKey: .underlineStyle)
-                attributes.removeValue(forKey: OutlineTextField.formattingAttribute)
+                attributes.removeValue(forKey: OutlineTextField.underlineAttribute)
             }
         case .highlight:
             if attributes[.backgroundColor] == nil {
                 attributes[.backgroundColor] = NSColor.systemYellow.withAlphaComponent(0.3)
-                attributes[OutlineTextField.formattingAttribute] = TextFormattingKind.highlight.rawValue
+                attributes[OutlineTextField.highlightAttribute] = true
             } else {
                 attributes.removeValue(forKey: .backgroundColor)
-                attributes.removeValue(forKey: OutlineTextField.formattingAttribute)
+                attributes.removeValue(forKey: OutlineTextField.highlightAttribute)
             }
         case .link:
             attributes.removeValue(forKey: .link)
@@ -279,6 +313,8 @@ final class AppKitOutlineEditorTextView: NSTextView {
 
 final class AppKitOutlineNoteTextView: NSTextView {
     weak var outlineView: AppKitOutlineDocumentView?
+    private let textUndoManager = UndoManager()
+    override var undoManager: UndoManager? { textUndoManager }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -344,8 +380,17 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
     private var rows: [AppKitOutlineRow] = []
     private var rowById: [UUID: AppKitOutlineRow] = [:]
-    private var measurementCache: [String: CGFloat] = [:]
+    private struct Measurement {
+        let width: CGFloat
+        let text: String
+        let formatting: [TextFormattingSpan]
+        let note: String
+        let textHeight: CGFloat
+        let noteHeight: CGFloat
+    }
+    private var measurementCache: [UUID: Measurement] = [:]
     private var trackingArea: NSTrackingArea?
+    private var dragCandidate: (nodeId: UUID, point: CGPoint, bullet: Bool)?
     private var lastAvailableWidth: CGFloat = 0
     private var lastVisibleRect: CGRect = .zero
     private var suppressTextDidChange = false
@@ -379,8 +424,16 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         lastVisibleRect = visibleRect
 
         rebuildRows(store: store, availableWidth: lastAvailableWidth)
-        applyPendingFocusIfNeeded()
-        applyPendingNoteFocusIfNeeded()
+        if let editingNodeId, rowById[editingNodeId] == nil || store.hasSelection {
+            finishEditing()
+        }
+        if let noteId = store.editingNoteId, rowById[noteId] == nil {
+            finishNoteEditing()
+        }
+        if window != nil {
+            applyPendingFocusIfNeeded()
+            applyPendingNoteFocusIfNeeded()
+        }
         updateEditorFrame()
         updateNoteEditorFrame()
         setNeedsDisplay(bounds)
@@ -413,7 +466,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         NSColor.textBackgroundColor.setFill()
         dirtyRect.fill()
 
-        let drawRect = dirtyRect.insetBy(dx: 0, dy: -80)
+        let drawRect = dirtyRect.intersection(visibleRect).insetBy(dx: 0, dy: -80)
         for row in rows where row.frame.intersects(drawRect) {
             drawRow(row, store: store)
         }
@@ -443,8 +496,8 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
         let point = convert(event.locationInWindow, from: nil)
         guard let row = row(at: point) else {
-            finishEditing(commit: true)
-            finishNoteEditing(commit: true)
+            finishEditing()
+            finishNoteEditing()
             store.clearSelection()
             reloadPreservingViewport()
             return
@@ -453,42 +506,39 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         if let noteFrame = row.noteFrame, noteFrame.contains(point) {
-            finishEditing(commit: true)
+            finishEditing()
             beginNoteEditing(row.node.id)
             return
         }
 
         if row.checkboxFrame.contains(point) {
-            finishEditing(commit: true)
-            finishNoteEditing(commit: true)
+            finishEditing()
+            finishNoteEditing()
             store.toggleDone(nodeId: row.node.id)
             reloadPreservingViewport()
             return
         }
 
         if row.chevronFrame.contains(point), !row.node.children.isEmpty {
-            finishEditing(commit: true)
-            finishNoteEditing(commit: true)
+            finishEditing()
+            finishNoteEditing()
             store.toggleExpanded(nodeId: row.node.id)
             reloadPreservingViewport()
             return
         }
 
-        if row.bulletFrame.contains(point) {
-            finishEditing(commit: true)
-            finishNoteEditing(commit: true)
-            if flags.contains(.shift) || flags.contains(.command) {
-                store.handleNodeClick(row.node.id, modifiers: flags)
-            } else {
-                store.zoomIn(nodeId: row.node.id)
-            }
-            reloadPreservingViewport()
+        let onBullet = row.bulletFrame.contains(point)
+        if (onBullet || store.selectedNodeIds.contains(row.node.id)),
+           !flags.contains(.shift), !flags.contains(.command) {
+            finishEditing()
+            finishNoteEditing()
+            dragCandidate = (row.node.id, point, onBullet)
             return
         }
 
         if flags.contains(.shift) || flags.contains(.command) {
-            finishEditing(commit: true)
-            finishNoteEditing(commit: true)
+            finishEditing()
+            finishNoteEditing()
             store.handleNodeClick(row.node.id, modifiers: flags)
             reloadPreservingViewport()
             return
@@ -496,6 +546,41 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
         let cursor = characterIndex(at: point, in: row)
         beginEditing(row.node.id, cursorPosition: cursor)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let store, let candidate = dragCandidate else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if store.draggedNodeIds.isEmpty {
+            guard hypot(point.x - candidate.point.x, point.y - candidate.point.y) >= 4 else { return }
+            store.beginDrag(nodeId: candidate.nodeId)
+        }
+        autoscroll(with: event)
+        if let target = row(at: point), store.canDrop(on: target.node.id) {
+            let above = point.y < target.frame.midY
+            let asChild = !above && point.x >= target.textFrame.minX + AppKitOutlineMetrics.indentWidth
+            store.updateDropTarget(target.node.id, above: above, asChild: asChild)
+        } else if let old = store.dropTargetId {
+            store.clearDropTarget(old)
+        }
+        setNeedsDisplay(visibleRect)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let candidate = dragCandidate, let store else { return }
+        dragCandidate = nil
+        if !store.draggedNodeIds.isEmpty {
+            if visibleRect.contains(convert(event.locationInWindow, from: nil)) {
+                _ = store.performDrop()
+            } else {
+                store.endDrag()
+            }
+        } else if candidate.bullet {
+            store.zoomIn(nodeId: candidate.nodeId)
+        } else if let row = rowById[candidate.nodeId] {
+            beginEditing(candidate.nodeId, cursorPosition: characterIndex(at: candidate.point, in: row))
+        }
+        reloadPreservingViewport()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -507,7 +592,9 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         if event.keyCode == 53 {
-            finishEditing(commit: true)
+            dragCandidate = nil
+            store.endDrag()
+            finishEditing()
             if store.hasSelection {
                 store.clearSelection()
             }
@@ -558,7 +645,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
         if textView === noteTextView {
             guard let nodeId = store.editingNoteId,
-                  let node = store.root.find(id: nodeId) else { return }
+                  let node = rowById[nodeId]?.node else { return }
             node.note = textView.string
             store.scheduleSave()
             rebuildRows(store: store, availableWidth: lastAvailableWidth)
@@ -568,7 +655,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         }
 
         guard let nodeId = editingNodeId,
-              let node = store.root.find(id: nodeId) else { return }
+              let node = rowById[nodeId]?.node else { return }
 
         node.text = textView.string
         node.formatting = Self.extractFormatting(from: textView.textStorage)
@@ -582,7 +669,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         if textView === noteTextView {
             switch commandSelector {
             case #selector(NSResponder.cancelOperation(_:)):
-                finishNoteEditing(commit: true)
+                finishNoteEditing()
                 reloadPreservingViewport()
                 return true
             default:
@@ -595,48 +682,61 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
         switch commandSelector {
         case #selector(NSResponder.insertNewline(_:)):
-            syncCurrentEditorText()
             let offset = textView.selectedRange.location
             store.splitAndInsert(after: nodeId, cursorOffset: offset)
+            store.markStructuralEditForUndoRoute()
             reloadPreservingViewport()
             return true
 
         case #selector(NSResponder.insertTab(_:)):
-            syncCurrentEditorText()
             if store.indent(nodeId: nodeId) {
+                store.markStructuralEditForUndoRoute()
                 reloadPreservingViewport()
             }
             return true
 
         case #selector(NSResponder.insertBacktab(_:)):
-            syncCurrentEditorText()
             if store.unindent(nodeId: nodeId) {
+                store.markStructuralEditForUndoRoute()
                 reloadPreservingViewport()
             }
             return true
 
+        case #selector(NSResponder.moveUpAndModifySelection(_:)):
+            guard textView.selectedRange.location == 0, store.previousVisibleNode(before: nodeId) != nil else { return false }
+            finishEditing()
+            store.startSelectionUp(from: nodeId)
+            reloadPreservingViewport()
+            return true
+
+        case #selector(NSResponder.moveDownAndModifySelection(_:)):
+            guard NSMaxRange(textView.selectedRange) == textView.string.utf16.count,
+                  store.nextVisibleNode(after: nodeId) != nil else { return false }
+            finishEditing()
+            store.startSelectionDown(from: nodeId)
+            reloadPreservingViewport()
+            return true
+
         case #selector(NSResponder.moveUp(_:)):
-            syncCurrentEditorText()
             if let prevId = store.previousVisibleNode(before: nodeId) {
-                beginEditing(prevId, cursorPosition: nil)
+                beginEditing(prevId, cursorPosition: nil, scrollIntoView: true)
             }
             return true
 
         case #selector(NSResponder.moveDown(_:)):
-            syncCurrentEditorText()
             if let nextId = store.nextVisibleNode(after: nodeId) {
-                beginEditing(nextId, cursorPosition: nil)
+                beginEditing(nextId, cursorPosition: nil, scrollIntoView: true)
             }
             return true
 
         case #selector(NSResponder.deleteBackward(_:)):
-            if textView.string.isEmpty {
+            if textView.string.isEmpty, let node = rowById[nodeId]?.node,
+               node.children.isEmpty, node.note.isEmpty {
                 store.deleteNode(nodeId: nodeId)
                 reloadPreservingViewport()
                 return true
             }
             if textView.selectedRange.location == 0 && textView.selectedRange.length == 0 {
-                syncCurrentEditorText()
                 store.mergeWithPrevious(nodeId: nodeId)
                 reloadPreservingViewport()
                 return true
@@ -644,7 +744,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             return false
 
         case #selector(NSResponder.cancelOperation(_:)):
-            finishEditing(commit: true)
+            finishEditing()
             store.selectNode(nodeId)
             reloadPreservingViewport()
             return true
@@ -659,7 +759,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
               let store else { return false }
         let pasteboard = NSPasteboard.general
         if pasteboard.data(forType: OutlineStore.nodePasteboardType) != nil {
-            syncCurrentEditorText()
             let pasted = store.pasteNodes(after: nodeId)
             if pasted {
                 store.markStructuralEditForUndoRoute()
@@ -669,7 +768,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         }
         if let text = pasteboard.string(forType: .string),
            text.contains(where: { $0 == "\n" || $0 == "\r" }) {
-            syncCurrentEditorText()
             let pasted = store.pasteNodes(after: nodeId)
             if pasted {
                 store.markStructuralEditForUndoRoute()
@@ -681,8 +779,8 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     }
 
     fileprivate func selectAllVisibleNodes() {
-        finishEditing(commit: true)
-        finishNoteEditing(commit: true)
+        finishEditing()
+        finishNoteEditing()
         store?.selectAllVisible()
         reloadPreservingViewport()
     }
@@ -690,8 +788,8 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     fileprivate func toggleDoneForEditingNode() {
         guard let nodeId = editingNodeId,
               let store else { return }
-        syncCurrentEditorText()
         store.toggleDone(nodeId: nodeId)
+        store.requestFocus(nodeId, cursorPosition: editorTextView?.selectedRange.location, scroll: false)
         store.markStructuralEditForUndoRoute()
         reloadPreservingViewport()
     }
@@ -699,7 +797,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     fileprivate func toggleNoteForEditingNode() {
         guard let nodeId = editingNodeId,
               let store else { return }
-        syncCurrentEditorText()
         store.toggleNote(nodeId: nodeId)
         reloadPreservingViewport()
     }
@@ -707,7 +804,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     fileprivate func moveEditingNodeUp() {
         guard let nodeId = editingNodeId,
               let store else { return }
-        syncCurrentEditorText()
         if store.moveUp(nodeId: nodeId) {
             store.markStructuralEditForUndoRoute()
             reloadPreservingViewport()
@@ -717,7 +813,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     fileprivate func moveEditingNodeDown() {
         guard let nodeId = editingNodeId,
               let store else { return }
-        syncCurrentEditorText()
         if store.moveDown(nodeId: nodeId) {
             store.markStructuralEditForUndoRoute()
             reloadPreservingViewport()
@@ -725,7 +820,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     }
 
     private func rebuildRows(store: OutlineStore, availableWidth: CGFloat) {
-        if measurementCache.count > 50000 {
+        if measurementCache.count > max(50000, rows.count * 2) {
             measurementCache.removeAll(keepingCapacity: true)
         }
 
@@ -734,18 +829,18 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         var y = store.zoomPath.isEmpty ? AppKitOutlineMetrics.topPaddingExpanded : AppKitOutlineMetrics.topPaddingZoomed
         let width = max(availableWidth, 1)
 
+        nextRows.reserveCapacity(visibleNodes.count)
+        // Keep deep branches editable in narrow windows without changing their hierarchy.
+        let maxDepth = max(0, Int((width - AppKitOutlineMetrics.textX(depth: 0) - 160) / AppKitOutlineMetrics.indentWidth))
         for item in visibleNodes {
-            let textX = AppKitOutlineMetrics.textX(depth: item.depth)
+            let depth = min(item.depth, maxDepth)
+            let textX = AppKitOutlineMetrics.textX(depth: depth)
             let textWidth = max(80, width - textX - AppKitOutlineMetrics.rightPadding)
-            let textHeight = measuredTextHeight(
-                for: item.node,
-                width: textWidth,
-                searchQuery: store.isSearchActive ? store.searchQuery : ""
-            )
-            let isEditingNote = store.editingNoteId == item.node.id
-            let noteHeight = item.node.note.isEmpty && !isEditingNote
-                ? 0
-                : max(AppKitOutlineMetrics.noteMinimumHeight, measuredNoteHeight(item.node.note, width: textWidth))
+            let measured = measurement(for: item.node, width: textWidth)
+            let textHeight = measured.textHeight
+            let noteHeight = store.editingNoteId == item.node.id
+                ? max(AppKitOutlineMetrics.noteMinimumHeight, measured.noteHeight)
+                : measured.noteHeight
             let rowContentHeight = max(AppKitOutlineMetrics.rowControlHeight, textHeight)
             let rowHeight = AppKitOutlineMetrics.rowVerticalPadding
                 + rowContentHeight
@@ -755,7 +850,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             let rowFrame = CGRect(x: 0, y: y, width: width, height: rowHeight)
             let controlY = y + AppKitOutlineMetrics.rowVerticalPadding
             let visualControlY = controlY + AppKitOutlineMetrics.controlTopOffset
-            let depthX = AppKitOutlineMetrics.horizontalPadding + CGFloat(item.depth) * AppKitOutlineMetrics.indentWidth
+            let depthX = AppKitOutlineMetrics.horizontalPadding + CGFloat(depth) * AppKitOutlineMetrics.indentWidth
             let checkboxFrame = CGRect(x: depthX, y: visualControlY, width: AppKitOutlineMetrics.checkboxWidth, height: AppKitOutlineMetrics.rowControlHeight)
             let chevronFrame = CGRect(x: checkboxFrame.maxX, y: visualControlY, width: AppKitOutlineMetrics.chevronWidth, height: AppKitOutlineMetrics.rowControlHeight)
             let bulletFrame = CGRect(x: chevronFrame.maxX, y: visualControlY, width: AppKitOutlineMetrics.bulletWidth, height: AppKitOutlineMetrics.rowControlHeight)
@@ -766,7 +861,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
             nextRows.append(AppKitOutlineRow(
                 node: item.node,
-                depth: item.depth,
+                depth: depth,
                 frame: rowFrame,
                 checkboxFrame: checkboxFrame,
                 chevronFrame: chevronFrame,
@@ -815,21 +910,22 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
     private func beginEditing(_ nodeId: UUID, cursorPosition: Int?, scrollIntoView: Bool = false) {
         guard let store,
-              let node = store.root.find(id: nodeId),
               let row = rowById[nodeId] else { return }
+        let node = row.node
 
         if editingNodeId != nodeId {
-            finishEditing(commit: true)
+            finishEditing()
         }
-        finishNoteEditing(commit: true)
+        finishNoteEditing()
 
         store.editingNodeId = nodeId
         store.focusedEditorNodeId = nodeId
         store.clearSelection()
-        store.saveUndoStateIfModified()
         editingNodeId = nodeId
 
         let textView = ensureEditorTextView()
+        // The text view is reused across nodes. Undo must never edit the next node.
+        textView.undoManager?.removeAllActions()
         suppressTextDidChange = true
         textView.textStorage?.setAttributedString(editorAttributedString(for: node, store: store))
         suppressTextDidChange = false
@@ -848,7 +944,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             in: textView.textStorage ?? NSTextStorage(),
             near: textView.selectedRange,
             fallbackFont: OutlineTextField.font,
-            fallbackColor: node.isDone ? .tertiaryLabelColor : .labelColor
+            fallbackColor: node.isDone ? .secondaryLabelColor : .labelColor
         )
 
         if scrollIntoView {
@@ -857,10 +953,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         setNeedsDisplay(row.frame)
     }
 
-    private func finishEditing(commit: Bool) {
-        if commit {
-            syncCurrentEditorText()
-        }
+    private func finishEditing() {
         if let store, let editingNodeId {
             if store.editingNodeId == editingNodeId {
                 store.editingNodeId = nil
@@ -879,10 +972,9 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
 
     private func beginNoteEditing(_ nodeId: UUID) {
         guard let store,
-              let node = store.root.find(id: nodeId),
-              rowById[nodeId] != nil else { return }
+              let node = rowById[nodeId]?.node else { return }
 
-        finishEditing(commit: true)
+        finishEditing()
         store.editingNoteId = nodeId
         store.pendingNoteFocusId = nil
         store.clearSelection()
@@ -890,6 +982,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         rebuildRows(store: store, availableWidth: lastAvailableWidth)
 
         let textView = ensureNoteTextView()
+        textView.undoManager?.removeAllActions()
         suppressTextDidChange = true
         textView.string = node.note
         suppressTextDidChange = false
@@ -906,10 +999,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         setNeedsDisplay(bounds)
     }
 
-    private func finishNoteEditing(commit: Bool) {
-        if commit {
-            syncCurrentNoteText()
-        }
+    private func finishNoteEditing() {
         if let store, let editingNoteId = store.editingNoteId {
             store.editingNoteId = nil
             store.pendingNoteFocusId = nil
@@ -919,23 +1009,6 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         if window?.firstResponder === noteTextView {
             window?.makeFirstResponder(self)
         }
-    }
-
-    private func syncCurrentEditorText() {
-        guard let nodeId = editingNodeId,
-              let textView = editorTextView,
-              let store,
-              let node = store.root.find(id: nodeId) else { return }
-        node.text = textView.string
-        node.formatting = Self.extractFormatting(from: textView.textStorage)
-    }
-
-    private func syncCurrentNoteText() {
-        guard let textView = noteTextView,
-              let store,
-              let nodeId = store.editingNoteId,
-              let node = store.root.find(id: nodeId) else { return }
-        node.note = textView.string
     }
 
     private func ensureEditorTextView() -> AppKitOutlineEditorTextView {
@@ -1021,6 +1094,12 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             NSBezierPath(roundedRect: row.frame.insetBy(dx: 2, dy: 0), xRadius: 5, yRadius: 5).fill()
         }
 
+        if store.dropTargetId == row.node.id {
+            let x = row.textFrame.minX + (store.dropAsChild ? AppKitOutlineMetrics.indentWidth : 0)
+            let y = store.dropAbove ? row.frame.minY : row.frame.maxY - 2
+            NSColor.controlAccentColor.setFill()
+            CGRect(x: x, y: y, width: max(0, row.textFrame.maxX - x), height: 2).fill()
+        }
         drawGuideLines(for: row)
         drawCheckbox(for: row, store: store)
         drawChevron(for: row)
@@ -1082,7 +1161,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             check.line(to: CGPoint(x: rect.maxX - rect.width * 0.22, y: rect.minY + rect.height * 0.28))
             check.stroke()
         } else {
-            NSColor.labelColor.withAlphaComponent(0.10).setStroke()
+            NSColor.labelColor.withAlphaComponent(0.30).setStroke()
             path.stroke()
         }
     }
@@ -1095,7 +1174,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         path.lineWidth = 1.6
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        NSColor.labelColor.withAlphaComponent(0.25).setStroke()
+        NSColor.labelColor.withAlphaComponent(0.40).setStroke()
 
         if row.node.isExpanded {
             path.move(to: CGPoint(x: center.x - 4, y: center.y - 2))
@@ -1117,7 +1196,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             outline.lineWidth = 1.25
             outline.stroke()
         }
-        NSColor.labelColor.withAlphaComponent(store.hoveredRowId == row.node.id ? 0.35 : 0.22).setFill()
+        NSColor.labelColor.withAlphaComponent(store.hoveredRowId == row.node.id ? 0.55 : 0.34).setFill()
         NSBezierPath(ovalIn: CGRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6)).fill()
     }
 
@@ -1138,15 +1217,18 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
         return nil
     }
 
-    private func measuredTextHeight(for node: OutlineNode, width: CGFloat, searchQuery: String) -> CGFloat {
-        let key = "\(node.id.uuidString)|\(Int(width.rounded()))|\(node.text)|\(node.formatting)|\(node.isDone)|\(searchQuery)"
-        if let cached = measurementCache[key] {
+    private func measurement(for node: OutlineNode, width: CGFloat) -> Measurement {
+        if let cached = measurementCache[node.id], cached.width == width,
+           cached.text == node.text, cached.formatting == node.formatting, cached.note == node.note {
             return cached
         }
-        let attributed = displayAttributedString(for: node, store: store)
-        let height = Self.measure(attributed: attributed, width: width)
-        measurementCache[key] = height
-        return height
+        // Search and completion change colors only, so they share layout measurements.
+        let attributed = displayAttributedString(for: node, store: nil)
+        let result = Measurement(width: width, text: node.text, formatting: node.formatting, note: node.note,
+                                 textHeight: Self.measure(attributed: attributed, width: width),
+                                 noteHeight: node.note.isEmpty ? 0 : measuredNoteHeight(node.note, width: width))
+        measurementCache[node.id] = result
+        return result
     }
 
     private func measuredNoteHeight(_ note: String, width: CGFloat) -> CGFloat {
@@ -1162,7 +1244,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     }
 
     private func displayAttributedString(for node: OutlineNode, store: OutlineStore?) -> NSAttributedString {
-        let baseColor: NSColor = node.isDone ? .tertiaryLabelColor : .labelColor
+        let baseColor: NSColor = node.isDone ? .secondaryLabelColor : .labelColor
         let attributed = NSMutableAttributedString(attributedString: OutlineTextField.styledAttributedString(
             from: node.text.isEmpty ? " " : node.text,
             baseFont: OutlineTextField.font,
@@ -1176,7 +1258,7 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
     }
 
     private func editorAttributedString(for node: OutlineNode, store: OutlineStore) -> NSAttributedString {
-        let baseColor: NSColor = node.isDone ? .tertiaryLabelColor : .labelColor
+        let baseColor: NSColor = node.isDone ? .secondaryLabelColor : .labelColor
         let attributed = NSMutableAttributedString(attributedString: OutlineTextField.styledAttributedString(
             from: node.text,
             baseFont: OutlineTextField.font,
@@ -1253,17 +1335,11 @@ final class AppKitOutlineDocumentView: NSView, NSTextViewDelegate {
             }
         }
 
-        storage.enumerateAttribute(OutlineTextField.formattingAttribute, in: fullRange) { value, range, _ in
-            guard range.length > 0,
-                  let rawValue = value as? String,
-                  let kind = TextFormattingKind(rawValue: rawValue) else { return }
-            switch kind {
-            case .highlight:
-                spans.append(TextFormattingSpan(kind: .highlight, location: range.location, length: range.length))
-            case .underline:
-                spans.append(TextFormattingSpan(kind: .underline, location: range.location, length: range.length))
-            case .bold, .italic, .link:
-                return
+        for (key, kind) in [(OutlineTextField.highlightAttribute, TextFormattingKind.highlight),
+                            (OutlineTextField.underlineAttribute, .underline)] {
+            storage.enumerateAttribute(key, in: fullRange) { value, range, _ in
+                guard value != nil else { return }
+                spans.append(TextFormattingSpan(kind: kind, location: range.location, length: range.length))
             }
         }
 

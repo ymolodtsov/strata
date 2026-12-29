@@ -73,6 +73,28 @@ class StrataDocument: NSDocument {
         store.resetViewState()
     }
 
+    /// Only associate a writable URL after the complete file has parsed.
+    func openContents(at url: URL) throws {
+        try read(from: url, ofType: "org.opml.opml")
+        fileType = "org.opml.opml"
+        if url.pathExtension.lowercased() == "opml" {
+            fileURL = url
+        } else {
+            fileURL = nil
+            displayName = url.deletingPathExtension().lastPathComponent
+            updateChangeCount(.changeDone)
+        }
+    }
+
+    func importWorkflowy(_ data: Data) throws {
+        let root = try OPMLService.parse(data: data, mode: .workflowy)
+        store.root = root
+        store.resetViewState()
+        fileURL = nil
+        fileType = "org.opml.opml"
+        updateChangeCount(.changeDone)
+    }
+
     // MARK: - Writing
 
     // Snapshot captured on the main thread before data(ofType:) runs on a background queue during auto-save.

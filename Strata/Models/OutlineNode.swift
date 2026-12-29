@@ -21,7 +21,9 @@ extension Array where Element == TextFormattingSpan {
 
         return compactMap { span in
             let location = Swift.max(0, Swift.min(span.location, textLength))
-            let end = Swift.max(location, Swift.min(span.location + span.length, textLength))
+            guard span.length > 0 else { return nil }
+            let (upper, overflow) = span.location.addingReportingOverflow(span.length)
+            let end = overflow ? textLength : Swift.min(upper, textLength)
             let length = end - location
             guard length > 0 else { return nil }
             return TextFormattingSpan(kind: span.kind, location: location, length: length, url: span.url)

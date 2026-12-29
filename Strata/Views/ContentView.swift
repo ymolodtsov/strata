@@ -27,6 +27,7 @@ struct ContentView: View {
                                 .font(.system(size: 12))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                     }
                     Button {
                         store.isSearchActive = false
@@ -55,6 +56,7 @@ struct ContentView: View {
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Zoom out")
 
                     Text(store.currentRoot.text.isEmpty ? "Untitled" : store.currentRoot.text)
                         .font(.system(size: 17, weight: .semibold))
@@ -71,7 +73,7 @@ struct ContentView: View {
 
             AppKitOutlineSurface(store: store)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.top, 8)
+                .padding(.top, 8)
 
             if store.hasSelection {
                 Divider()
@@ -93,6 +95,10 @@ struct ContentView: View {
         })
         .frame(minWidth: 400, minHeight: 300)
         .onAppear {
+            removeEventMonitor()
+            installEventMonitor()
+        }
+        .onChange(of: ObjectIdentifier(store)) {
             removeEventMonitor()
             installEventMonitor()
         }
@@ -139,6 +145,8 @@ struct ContentView: View {
                 return nil
             }
 
+            // The search field owns delete, selection, and clipboard shortcuts.
+            if searchFocused { return event }
             guard store.hasSelection else { return event }
 
             // Escape — clear selection
@@ -316,6 +324,7 @@ private struct SelectionBarView: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 

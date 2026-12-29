@@ -13,30 +13,18 @@ class StrataDocumentController: NSDocumentController {
     ///   2. It is pushed onto this queue
     ///   3. `openWindow(id: "main")` is called
     ///   4. DocumentWindowView.onAppear pops the document and uses its store
-    private static var _pendingDocuments: [(doc: StrataDocument, timestamp: CFAbsoluteTime)] = []
-
-    static var pendingDocuments: [StrataDocument] {
-        get {
-            // Discard entries older than 5 seconds to prevent stale documents
-            let cutoff = CFAbsoluteTimeGetCurrent() - 5
-            _pendingDocuments.removeAll { $0.timestamp < cutoff }
-            return _pendingDocuments.map(\.doc)
-        }
-        set {
-            // Only used for clearing or direct assignment
-            _pendingDocuments = newValue.map { ($0, CFAbsoluteTimeGetCurrent()) }
-        }
-    }
+    // Large outlines can keep the main thread busy while other tabs wait.
+    // Keep each document queued until its window actually adopts it.
+    private(set) static var pendingDocuments: [StrataDocument] = []
 
     static func enqueuePendingDocument(_ doc: StrataDocument) {
-        _pendingDocuments.append((doc, CFAbsoluteTimeGetCurrent()))
+        guard !pendingDocuments.contains(where: { $0 === doc }) else { return }
+        pendingDocuments.append(doc)
     }
 
     static func dequeuePendingDocument() -> StrataDocument? {
-        let cutoff = CFAbsoluteTimeGetCurrent() - 5
-        _pendingDocuments.removeAll { $0.timestamp < cutoff }
-        guard !_pendingDocuments.isEmpty else { return nil }
-        return _pendingDocuments.removeFirst().doc
+        guard !pendingDocuments.isEmpty else { return nil }
+        return pendingDocuments.removeFirst()
     }
 
     // MARK: - Factory overrides
@@ -48,9 +36,7 @@ class StrataDocumentController: NSDocumentController {
 
     override func makeDocument(withContentsOf url: URL, ofType typeName: String) throws -> NSDocument {
         let doc = StrataDocument()
-        try doc.read(from: url, ofType: typeName)
-        doc.fileURL = url
-        doc.fileType = typeName
+        try doc.openContents(at: url)
         return doc
     }
 
@@ -75,7 +61,7 @@ class StrataDocumentController: NSDocumentController {
             WindowTabCoordinator.requestNextWindowAsTab()
             openWindow("main")
         } catch {
-            NSSound.beep()
+            NSApp.presentError(error)
         }
     }
 

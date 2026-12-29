@@ -45,6 +45,8 @@ struct OutlineTextField: NSViewRepresentable {
     }()
 
     static let formattingAttribute = NSAttributedString.Key("family.ma.strata.formattingKind")
+    static let underlineAttribute = NSAttributedString.Key("family.ma.strata.underline")
+    static let highlightAttribute = NSAttributedString.Key("family.ma.strata.highlight")
     static let manualLinkURLAttribute = NSAttributedString.Key("family.ma.strata.linkURL")
     private static let urlPattern = try? NSRegularExpression(
         pattern: "https?://[^\\s\\]>\"]+",
@@ -344,8 +346,10 @@ struct OutlineTextField: NSViewRepresentable {
             case .italic:
                 applyFontTrait(.italicFontMask, to: range)
             case .underline:
+                attributed.addAttribute(underlineAttribute, value: true, range: range)
                 attributed.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
             case .highlight:
+                attributed.addAttribute(highlightAttribute, value: true, range: range)
                 attributed.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.3), range: range)
             case .link:
                 guard let urlString = span.url?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -379,8 +383,7 @@ struct OutlineTextField: NSViewRepresentable {
             let trimmedFromEnd = (raw as NSString).length - (trimmed as NSString).length
             let linkRange = NSRange(location: match.range.location,
                                     length: match.range.length - trimmedFromEnd)
-            let existingKind = attributed.attribute(formattingAttribute, at: linkRange.location, effectiveRange: nil) as? String
-            if existingKind == TextFormattingKind.link.rawValue { return }
+            if attributed.attribute(.link, at: linkRange.location, effectiveRange: nil) != nil { return }
 
             attributed.addAttributes([
                 .link: url,

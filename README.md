@@ -47,7 +47,16 @@ Strata uses OPML as its primary file format. It stores Strata-specific state usi
 
 Other OPML apps should still be able to read the outline text, though they may ignore Strata-specific metadata.
 
-Use **File > Import from Workflowy OPML...** for Workflowy exports. The importer reads Workflowy notes from `note` or `_note`, completed state from `_complete` and common completed variants, and converts inline OPML HTML such as bold, italic, underline, links, and highlights into Strata formatting spans. Workflowy `#` and `@` tags import as plain text. Imports open as untitled Strata documents so the original Workflowy export is not overwritten.
+### Import from Workflowy
+
+Choose **OPML** in Workflowy’s Export or Export all dialog. In Strata, use the File menu.
+
+- For a downloaded `.opml` file, choose **Import from Workflowy OPML…**.
+- If you chose Copy in Workflowy, choose **Import Workflowy OPML from Clipboard**.
+
+Strata opens an unsaved copy. Press ⌘S to save it under a new name. Use **Open** for regular OPML files. It keeps inline text literal and edits the file in place.
+
+Import preserves hierarchy, repeated bullets, completed items, tags, multiline notes, bold, italic, underline, links and highlights. Notes use plain text and include labeled link destinations in parentheses. Dates, code, strikethrough and colored text keep their text without the original styling or behavior. Mentions without a name use the exported ID. Mirrored bullets become independent copies when the export contains no mirror identity.
 
 ## Build From Source
 
@@ -67,6 +76,10 @@ The built app will be at:
 ```sh
 build/DerivedData/Build/Products/Release/Strata.app
 ```
+
+## Regression checks
+
+Run `bash Tests/run.sh` on macOS with Xcode. Pass an optional Workflowy export path to also check every item through a save and reload, e.g. `bash Tests/run.sh ~/Downloads/example.opml`. The checks use native AppKit views and write light and dark screenshots into the ignored `build/` folder.
 
 ## Status
 
